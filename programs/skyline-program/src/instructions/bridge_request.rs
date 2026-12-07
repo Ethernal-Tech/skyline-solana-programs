@@ -103,6 +103,11 @@ pub struct BridgeRequest<'info> {
         constraint = treasury.key() == fee_config.treasury @ CustomError::InvalidTreasury
     )]
     pub treasury: UncheckedAccount<'info>,
+
+    /// Instructions sysvar, read to reject other instructions of this program in the transaction.
+    /// CHECK: Address-constrained to the instructions sysvar.
+    #[account(address = anchor_lang::solana_program::sysvar::instructions::ID)]
+    pub instructions: UncheckedAccount<'info>,
 }
 
 impl<'info> BridgeRequest<'info> {
@@ -126,6 +131,7 @@ impl<'info> BridgeRequest<'info> {
     /// * `InvalidAmount` - If amount is zero
     /// * `InsufficientFunds` - If the user doesn't have enough tokens to bridge
     /// * `InvalidVault` - If vault_ata address doesn't match the canonical ATA for (vault, mint)
+    /// * `MultipleProgramInstructions` - If another instruction of this program is in the transaction
     ///
     /// # Process Flow
     /// 1. Validates that the amount is greater than zero
@@ -143,6 +149,8 @@ impl<'info> BridgeRequest<'info> {
         destination_chain: String,
         fee: u64,
     ) -> Result<()> {
+        require_single_program_instruction(&ctx.accounts.instructions.to_account_info())?;
+
         let mint = &ctx.accounts.mint;
         let from = &ctx.accounts.signers_ata;
         let signer = &ctx.accounts.signer;

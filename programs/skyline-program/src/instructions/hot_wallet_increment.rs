@@ -81,6 +81,11 @@ pub struct HotWalletIncrement<'info> {
 
     /// Associated token program — required for ATA creation CPI.
     pub associated_token_program: Program<'info, AssociatedToken>,
+
+    /// Instructions sysvar, read to reject other instructions of this program in the transaction.
+    /// CHECK: Address-constrained to the instructions sysvar.
+    #[account(address = anchor_lang::solana_program::sysvar::instructions::ID)]
+    pub instructions: UncheckedAccount<'info>,
 }
 
 impl<'info> HotWalletIncrement<'info> {
@@ -102,7 +107,10 @@ impl<'info> HotWalletIncrement<'info> {
     ///                           owner doesn't match the signer
     /// * `InvalidVault`        - `vault_ata` is not the canonical ATA for
     ///                           (vault, mint) on the wSOL branch
+    /// * `MultipleProgramInstructions` - another instruction of this program is in the tx
     pub fn process_instruction(ctx: Context<HotWalletIncrement>, amount: u64) -> Result<()> {
+        require_single_program_instruction(&ctx.accounts.instructions.to_account_info())?;
+
         require!(amount > 0, CustomError::InvalidAmount);
 
         let signer = &ctx.accounts.signer;

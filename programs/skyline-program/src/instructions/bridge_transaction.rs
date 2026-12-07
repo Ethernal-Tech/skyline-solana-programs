@@ -163,7 +163,8 @@ pub struct BridgeTransaction<'info> {
     /// Associated token program — required for ATA creation CPIs.
     pub associated_token_program: Program<'info, AssociatedToken>,
 
-    /// Instructions sysvar used to read and validate the preceding ed25519 ix.
+    /// Instructions sysvar used to read and validate the preceding ed25519 ix, and to reject
+    /// other instructions of this program in the transaction.
     /// CHECK: Address-constrained to the instructions sysvar.
     #[account(address = anchor_lang::solana_program::sysvar::instructions::ID)]
     pub instructions: UncheckedAccount<'info>,
@@ -225,6 +226,7 @@ impl<'info> BridgeTransaction<'info> {
     /// * `InvalidTokenAccount`      - A recipient ATA address doesn't match derived value
     /// * `InvalidVault`             - A vault ATA address doesn't match derived value
     /// * `InsufficientVaultLamports` - A native-SOL transfer would drop the vault PDA below rent-exempt
+    /// * `MultipleProgramInstructions` - Another instruction of this program is in the transaction
     ///
     /// # Process Flow
     /// 1.  Validate transfer count (≥ 1) and token-id list bounds
@@ -242,6 +244,8 @@ impl<'info> BridgeTransaction<'info> {
     /// 10. Emit BatchTransactionExecutedEvent
     /// 11. Advance validator_set.last_batch_id
     pub fn process_instruction(ctx: Context<'_, '_, 'info, 'info, Self>) -> Result<()> {
+        require_single_program_instruction(&ctx.accounts.instructions.to_account_info())?;
+
         // Validator pubkeys and signed payload are sourced from the neighboring ed25519 ix.
         let ed25519_batch = verify_ed25519_batch(&ctx.accounts.instructions.to_account_info())?;
         let pubkeys = ed25519_batch.signers;

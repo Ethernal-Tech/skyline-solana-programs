@@ -215,6 +215,13 @@
           "writable": true
         },
         {
+          "name": "instructions",
+          "docs": [
+            "Instructions sysvar, read to reject other instructions of this program in the transaction."
+          ],
+          "address": "Sysvar1nstructions1111111111111111111111111"
+        },
+        {
           "name": "event_authority",
           "pda": {
             "seeds": [
@@ -384,7 +391,8 @@
         {
           "name": "instructions",
           "docs": [
-            "Instructions sysvar used to read and validate the preceding ed25519 ix."
+            "Instructions sysvar used to read and validate the preceding ed25519 ix, and to reject",
+            "other instructions of this program in the transaction."
           ],
           "address": "Sysvar1nstructions1111111111111111111111111"
         },
@@ -638,6 +646,13 @@
             "Associated token program — required for ATA creation CPI."
           ],
           "address": "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+        },
+        {
+          "name": "instructions",
+          "docs": [
+            "Instructions sysvar, read to reject other instructions of this program in the transaction."
+          ],
+          "address": "Sysvar1nstructions1111111111111111111111111"
         },
         {
           "name": "event_authority",
@@ -2212,6 +2227,11 @@
       "code": 6039,
       "name": "InvalidNewAuthority",
       "msg": "New authority must sign, be non-default, and differ from the current authority"
+    },
+    {
+      "code": 6040,
+      "name": "MultipleProgramInstructions",
+      "msg": "Only one instruction of this program is allowed per transaction"
     }
   ],
   "types": [

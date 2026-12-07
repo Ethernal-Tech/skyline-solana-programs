@@ -217,4 +217,10 @@ pub enum CustomError {
 
     #[msg("New authority must sign, be non-default, and differ from the current authority")]
     InvalidNewAuthority,
+
+    /// Fired when another top-level instruction in the same transaction calls this program.
+    /// The oracle keys events by transaction signature, so only one event-emitting
+    /// instruction is allowed per transaction.
+    #[msg("Only one instruction of this program is allowed per transaction")]
+    MultipleProgramInstructions,
 }

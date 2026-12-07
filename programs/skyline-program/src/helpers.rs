@@ -3,6 +3,13 @@
 //! This module contains utility functions used throughout the bridge program
 //! for common operations like threshold calculation and authority validation.
 
+use anchor_lang::prelude::*;
+use anchor_lang::solana_program::sysvar::instructions::{
+    load_current_index_checked, load_instruction_at_checked,
+};
+
+use crate::CustomError;
+
 /// Calculates the consensus threshold for a given number of validators.
 ///
 /// Formula: `num_signers - floor((num_signers - 1) / 3)`
@@ -30,4 +37,46 @@
 pub fn calculate_threshold(num_signers: usize) -> u8 {
     // Integer division automatically floors in Rust
     num_signers as u8 - ((num_signers - 1) / 3) as u8
+}
+
+/// Rejects the transaction if any other top-level instruction calls this program.
+///
+/// Every event-emitting instruction (`bridge_request`, `bridge_transaction`,
+/// `hot_wallet_increment`) calls this first. The oracle keys what it stores by the transaction
+/// signature, so two of these events in one transaction would overwrite each other off-chain.
+/// Allowing one program instruction per transaction keeps it to one event per signature.
+///
+/// Only top-level instructions are checked: a call to this program through CPI from another
+/// program is not caught here.
+///
+/// # Errors
+/// * `InvalidRemainingAccounts`    - The instructions sysvar cannot be read
+/// * `MultipleProgramInstructions` - Another top-level instruction calls this program
+pub fn require_single_program_instruction(instructions_sysvar: &AccountInfo) -> Result<()> {
+    // Also checks that the account is the instructions sysvar.
+    let current_ix_idx = load_current_index_checked(instructions_sysvar)
+        .map_err(|_| error!(CustomError::InvalidRemainingAccounts))?;
+
+    // The sysvar data starts with the number of top-level instructions as a u16 LE.
+    let ix_count = {
+        let data = instructions_sysvar.try_borrow_data()?;
+        require!(data.len() >= 2, CustomError::InvalidRemainingAccounts);
+        u16::from_le_bytes([data[0], data[1]])
+    };
+
+    for idx in 0..ix_count {
+        if idx == current_ix_idx {
+            continue;
+        }
+
+        let ix = load_instruction_at_checked(idx as usize, instructions_sysvar)
+            .map_err(|_| error!(CustomError::InvalidRemainingAccounts))?;
+
+        require!(
+            ix.program_id != crate::ID,
+            CustomError::MultipleProgramInstructions
+        );
+    }
+
+    Ok(())
 }
