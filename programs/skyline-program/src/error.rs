@@ -223,4 +223,10 @@ pub enum CustomError {
     /// instruction is allowed per transaction.
     #[msg("Only one instruction of this program is allowed per transaction")]
     MultipleProgramInstructions,
+
+    /// Fired when an event-emitting instruction is called through CPI from another program.
+    /// Another program could call this program several times in one top-level instruction,
+    /// which would put several events under one transaction signature.
+    #[msg("This instruction must be called directly by the transaction, not through CPI")]
+    CpiNotAllowed,
 }

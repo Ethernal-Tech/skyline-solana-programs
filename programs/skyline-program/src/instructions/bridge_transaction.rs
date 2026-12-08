@@ -227,6 +227,7 @@ impl<'info> BridgeTransaction<'info> {
     /// * `InvalidVault`             - A vault ATA address doesn't match derived value
     /// * `InsufficientVaultLamports` - A native-SOL transfer would drop the vault PDA below rent-exempt
     /// * `MultipleProgramInstructions` - Another instruction of this program is in the transaction
+    /// * `CpiNotAllowed`            - This instruction is called through CPI
     ///
     /// # Process Flow
     /// 1.  Validate transfer count (≥ 1) and token-id list bounds

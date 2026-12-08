@@ -108,6 +108,7 @@ impl<'info> HotWalletIncrement<'info> {
     /// * `InvalidVault`        - `vault_ata` is not the canonical ATA for
     ///                           (vault, mint) on the wSOL branch
     /// * `MultipleProgramInstructions` - another instruction of this program is in the tx
+    /// * `CpiNotAllowed`       - this instruction is called through CPI
     pub fn process_instruction(ctx: Context<HotWalletIncrement>, amount: u64) -> Result<()> {
         require_single_program_instruction(&ctx.accounts.instructions.to_account_info())?;
 

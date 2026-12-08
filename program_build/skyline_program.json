@@ -2232,6 +2232,11 @@
       "code": 6040,
       "name": "MultipleProgramInstructions",
       "msg": "Only one instruction of this program is allowed per transaction"
+    },
+    {
+      "code": 6041,
+      "name": "CpiNotAllowed",
+      "msg": "This instruction must be called directly by the transaction, not through CPI"
     }
   ],
   "types": [

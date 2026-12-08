@@ -132,6 +132,7 @@ impl<'info> BridgeRequest<'info> {
     /// * `InsufficientFunds` - If the user doesn't have enough tokens to bridge
     /// * `InvalidVault` - If vault_ata address doesn't match the canonical ATA for (vault, mint)
     /// * `MultipleProgramInstructions` - If another instruction of this program is in the transaction
+    /// * `CpiNotAllowed` - If this instruction is called through CPI
     ///
     /// # Process Flow
     /// 1. Validates that the amount is greater than zero
