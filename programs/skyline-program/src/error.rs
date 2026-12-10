@@ -217,4 +217,21 @@ pub enum CustomError {
 
     #[msg("New authority must sign, be non-default, and differ from the current authority")]
     InvalidNewAuthority,
+
+    /// Fired when another top-level instruction in the same transaction calls this program.
+    /// The oracle keys events by transaction signature, so only one event-emitting
+    /// instruction is allowed per transaction.
+    #[msg("Only one instruction of this program is allowed per transaction")]
+    MultipleProgramInstructions,
+
+    /// Fired when an event-emitting instruction is called through CPI from another program.
+    /// Another program could call this program several times in one top-level instruction,
+    /// which would put several events under one transaction signature.
+    #[msg("This instruction must be called directly by the transaction, not through CPI")]
+    CpiNotAllowed,
+
+    /// Fired when `bridge_transaction` runs after the signed `expiry_slot`. The oracles may
+    /// already have declared the batch failed and paid its transactions through another batch.
+    #[msg("Batch expired: the current slot is past the signed expiry slot")]
+    BatchExpired,
 }
