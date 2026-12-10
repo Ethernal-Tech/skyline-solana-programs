@@ -277,7 +277,7 @@ bridge_transaction()
 
 **Caller:** Relayer (pays rent for any new recipient ATAs).
 
-**Consensus source:** Validator approvals and the full batch intent (`receivers`, `fee_amount`, `batch_id`, `blockhash`) are read from a neighboring `ed25519` verification instruction (`sendtx.SolanaPayload` in the signed message). Validator signer accounts are **not** part of `remaining_accounts`.
+**Consensus source:** Validator approvals and the full batch intent (`receivers`, `fee_amount`, `batch_id`, `blockhash`, `expiry_slot`) are read from a neighboring `ed25519` verification instruction (`sendtx.SolanaPayload` in the signed message). Validator signer accounts are **not** part of `remaining_accounts`.
 
 On-chain, receivers are turned into `TransferItem` entries and a deduplicated mint list (same mint-index rules as the Go relayer). **`remaining_accounts` must still match that derived layout** — mints, wallets, registries, ATAs, vault ATAs in the documented order.
 
@@ -295,6 +295,7 @@ Sections are fully positional and sized from `mints.len()` and `transfers.len()`
 - `1 <= mints.len() <= transfers.len()` (every mint referenced by at least one transfer)
 - All `mint_index` values in bounds; all `amount` values > 0
 - `batch_id > validator_set.last_batch_id`
+- `Clock.slot <= expiry_slot`: the signatures cover the payload, not the transaction, so anyone can submit a batch; the oracles declare a batch failed only after a slot past its `expiry_slot` is finalized, so a failed batch can never be paid next to the batch that replaces it
 - A neighboring `ed25519` verify instruction must be present (immediately before or after) and provide at least one signer pubkey
 - Extracted signer pubkeys must be deduplicated, all registered validators, and count `>= threshold`
 - Each `TokenRegistry` PDA address verified before deserialisation

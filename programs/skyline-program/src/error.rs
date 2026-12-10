@@ -229,4 +229,9 @@ pub enum CustomError {
     /// which would put several events under one transaction signature.
     #[msg("This instruction must be called directly by the transaction, not through CPI")]
     CpiNotAllowed,
+
+    /// Fired when `bridge_transaction` runs after the signed `expiry_slot`. The oracles may
+    /// already have declared the batch failed and paid its transactions through another batch.
+    #[msg("Batch expired: the current slot is past the signed expiry slot")]
+    BatchExpired,
 }

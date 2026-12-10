@@ -52,6 +52,7 @@ type SolanaPayloadInput = {
   receivers: { address: Uint8Array; tokenId: number; amount: bigint }[];
   feeAmount: bigint;
   batchId: bigint;
+  expirySlot: bigint;
 };
 
 function encodeSolanaPayload(payload: SolanaPayloadInput): Buffer {
@@ -64,7 +65,8 @@ function encodeSolanaPayload(payload: SolanaPayloadInput): Buffer {
     uvarint(payload.receivers.length),
     ...receiverParts,
     u64LE(payload.feeAmount),
-    u64LE(payload.batchId)
+    u64LE(payload.batchId),
+    u64LE(payload.expirySlot)
   ]);
 }
 
@@ -156,7 +158,8 @@ describe("bridge-transaction ed25519 flow", () => {
     batchId: BN,
     transfers: TransferItem[],
     tokenIds: number[],
-    feeAmount = 0n
+    feeAmount = 0n,
+    expirySlot = 0xffffffffffffffffn
   ) =>
     encodeSolanaPayload({
       blockhash: Buffer.alloc(32, 7),
@@ -166,7 +169,8 @@ describe("bridge-transaction ed25519 flow", () => {
         amount: BigInt(t.amount.toString())
       })),
       feeAmount,
-      batchId: BigInt(batchId.toString())
+      batchId: BigInt(batchId.toString()),
+      expirySlot
     });
 
   const buildRemainingAccounts = (
@@ -400,6 +404,48 @@ describe("bridge-transaction ed25519 flow", () => {
 
     const ata = await getAccount(provider.connection, recipientAta);
     expect(ata.owner.toBase58()).to.equal(recipient.toBase58());
+  });
+
+  describe("expiry slot", () => {
+    const sendBatch = async (batchId: BN, amount: BN, expirySlot: bigint) => {
+      const transfers: TransferItem[] = [{ recipient, mintIndex: 0, amount }];
+      const msg = makeSignedPayload(batchId, transfers, [177], 0n, expirySlot);
+      const edIx = buildEd25519BatchIx(validatorSigners.slice(0, threshold), msg);
+      const bridgeIx = await buildBridgeIx(transfers, [mint], batchId);
+      await sendTx([bridgeIx, edIx]);
+    };
+
+    it("fails when the current slot is past the expiry slot", async () => {
+      const batchId = new BN(await fixture.nextBatchId());
+      const recipientAta = getAssociatedTokenAddressSync(mint, recipient);
+      const before = await fixture.tokenBalances.getBalance(recipientAta);
+      const expired = BigInt(await provider.connection.getSlot("confirmed")) - 1n;
+
+      let threw = false;
+      try {
+        await sendBatch(batchId, new BN(1000), expired);
+      } catch (e: any) {
+        threw = true;
+        assertTxError(e, "BatchExpired", "past the signed expiry slot");
+      }
+      expect(threw).to.equal(true);
+
+      const after = await fixture.tokenBalances.getBalance(recipientAta);
+      expect(after.toString()).to.equal(before.toString());
+    });
+
+    it("passes when the expiry slot is still ahead", async () => {
+      const batchId = new BN(await fixture.nextBatchId());
+      const amount = new BN(4242);
+      const recipientAta = getAssociatedTokenAddressSync(mint, recipient);
+      const before = await fixture.tokenBalances.getBalance(recipientAta);
+      const ahead = BigInt(await provider.connection.getSlot("confirmed")) + 150n;
+
+      await sendBatch(batchId, amount, ahead);
+
+      const after = await fixture.tokenBalances.getBalance(recipientAta);
+      expect((after - before).toString()).to.equal(amount.toString());
+    });
   });
 
   describe("one program instruction per transaction", () => {

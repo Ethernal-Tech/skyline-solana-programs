@@ -218,7 +218,7 @@ describe("skyline-program initialize", () => {
       assertValidBump(fc.bump);
 
       const pc = await fixture.getProgramConfig();
-      expect(pc.versionString).to.equal("1.1.0");
+      expect(pc.versionString).to.equal("2.0.0");
       expect(pc.authority.toBase58()).to.equal(owner.publicKey.toBase58());
       expect(pc.deployedAt.toNumber()).to.be.greaterThan(0);
     });

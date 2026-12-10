@@ -49,6 +49,7 @@ export type SolanaPayloadInput = {
   receivers: { address: Uint8Array; tokenId: number; amount: bigint }[];
   feeAmount: bigint;
   batchId: bigint;
+  expirySlot: bigint;
 };
 
 export function encodeSolanaPayload(payload: SolanaPayloadInput): Buffer {
@@ -61,7 +62,8 @@ export function encodeSolanaPayload(payload: SolanaPayloadInput): Buffer {
     uvarint(payload.receivers.length),
     ...receiverParts,
     u64LE(payload.feeAmount),
-    u64LE(payload.batchId)
+    u64LE(payload.batchId),
+    u64LE(payload.expirySlot)
   ]);
 }
 
@@ -111,11 +113,15 @@ export function buildEd25519BatchIx(signers: web3.Keypair[], message: Buffer) {
   });
 }
 
+/** Expiry slot for tests that are not about expiry: u64 max, the batch never expires. */
+export const NEVER_EXPIRES = 0xffffffffffffffffn;
+
 export function makeSignedPayload(
   batchId: BN,
   transfers: BridgeTransferItem[],
   tokenIds: number[],
-  feeAmount = 0n
+  feeAmount = 0n,
+  expirySlot = NEVER_EXPIRES
 ): Buffer {
   return encodeSolanaPayload({
     blockhash: Buffer.alloc(32, 7),
@@ -125,7 +131,8 @@ export function makeSignedPayload(
       amount: BigInt(t.amount.toString())
     })),
     feeAmount,
-    batchId: BigInt(batchId.toString())
+    batchId: BigInt(batchId.toString()),
+    expirySlot
   });
 }
 

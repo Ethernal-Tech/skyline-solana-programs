@@ -11,6 +11,9 @@
 //!
 //! Validator consensus is enforced in a single call — no multi-round accumulation.
 //! The `batch_id` must strictly increase to prevent replay attacks.
+//! The batch must execute by the signed `expiry_slot`: the signatures cover the payload, not the
+//! transaction, so anyone can resubmit a batch, and without the expiry a batch the oracles
+//! declared failed could still be paid next to the batch that replaces it.
 //!
 //! ## Branch types
 //!
@@ -89,13 +92,16 @@ pub struct BridgingTxReceiver {
 ///
 /// Binary layout matches `sendtx.SolanaPayload` (`gagliardetto/binary` bin encoding):
 /// `blockhash` ([u8;32]), `receivers` (uvarint-prefixed vec),
-/// `fee_amount` (u64 LE), `batch_id` (u64 LE).
+/// `fee_amount` (u64 LE), `batch_id` (u64 LE), `expiry_slot` (u64 LE).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SolanaPayload {
     pub blockhash: [u8; 32],
     pub receivers: Vec<BridgingTxReceiver>,
     pub fee_amount: u64,
     pub batch_id: u64,
+    /// Last slot in which the batch can execute. The oracles declare the batch failed only
+    /// after a later slot is finalized, so a batch they gave up on can never be paid.
+    pub expiry_slot: u64,
 }
 
 /// Result of parsing the neighboring ed25519 verify instruction.
@@ -212,6 +218,7 @@ impl<'info> BridgeTransaction<'info> {
     ///
     /// # Errors
     /// * `InvalidBatchId`           - `batch_id` ≤ `last_batch_id` (caught by constraint)
+    /// * `BatchExpired`             - The current slot is past the signed `expiry_slot`
     /// * `InvalidTransferCount`     - No transfers provided
     /// * `InvalidMintList`          - Token-id list empty, or longer than `transfers`
     /// * `InvalidAmount`            - Any transfer amount is zero
@@ -230,7 +237,7 @@ impl<'info> BridgeTransaction<'info> {
     /// * `CpiNotAllowed`            - This instruction is called through CPI
     ///
     /// # Process Flow
-    /// 1.  Validate transfer count (≥ 1) and token-id list bounds
+    /// 1.  Validate transfer count (≥ 1), `batch_id` and `expiry_slot`
     /// 2.  Validate all mint_index values and amounts per transfer
     /// 3.  Compute section offsets, validate total remaining_accounts count
     /// 4.  Slice remaining_accounts into 6 typed sections
@@ -262,6 +269,11 @@ impl<'info> BridgeTransaction<'info> {
         require!(
             ctx.accounts.validator_set.last_batch_id < signed_payload.batch_id,
             CustomError::InvalidBatchId
+        );
+
+        require!(
+            Clock::get()?.slot <= signed_payload.expiry_slot,
+            CustomError::BatchExpired
         );
 
         // ── 2. Validate per-receiver fields and derive token IDs / transfers ─────
@@ -761,6 +773,7 @@ fn parse_solana_payload(data: &[u8]) -> Result<SolanaPayload> {
 
     let fee_amount = reader.read_u64()?;
     let batch_id = reader.read_u64()?;
+    let expiry_slot = reader.read_u64()?;
     reader.ensure_eof()?;
 
     Ok(SolanaPayload {
@@ -768,5 +781,6 @@ fn parse_solana_payload(data: &[u8]) -> Result<SolanaPayload> {
         receivers,
         fee_amount,
         batch_id,
+        expiry_slot,
     })
 }
