@@ -1910,6 +1910,19 @@
       ]
     },
     {
+      "name": "BatchExpiredEvent",
+      "discriminator": [
+        61,
+        75,
+        165,
+        193,
+        99,
+        148,
+        80,
+        189
+      ]
+    },
+    {
       "name": "BridgeRequestEvent",
       "discriminator": [
         162,
@@ -2237,11 +2250,6 @@
       "code": 6041,
       "name": "CpiNotAllowed",
       "msg": "This instruction must be called directly by the transaction, not through CPI"
-    },
-    {
-      "code": 6042,
-      "name": "BatchExpired",
-      "msg": "Batch expired: the current slot is past the signed expiry slot"
     }
   ],
   "types": [
@@ -2266,6 +2274,27 @@
               "Authority now stored on `FeeConfig` and `ProgramConfig`."
             ],
             "type": "pubkey"
+          }
+        ]
+      }
+    },
+    {
+      "name": "BatchExpiredEvent",
+      "docs": [
+        "Event emitted when a validator-signed batch arrives after its signed `expiry_slot`.",
+        "",
+        "The batch pays nothing; its `batch_id` is used up so the batch can never run again, like a",
+        "batch past its TTL on the EVM gateway."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "batch_id",
+            "docs": [
+              "The batch ID of the expired batch"
+            ],
+            "type": "u64"
           }
         ]
       }

@@ -295,9 +295,9 @@ Sections are fully positional and sized from `mints.len()` and `transfers.len()`
 - `1 <= mints.len() <= transfers.len()` (every mint referenced by at least one transfer)
 - All `mint_index` values in bounds; all `amount` values > 0
 - `batch_id > validator_set.last_batch_id`
-- `Clock.slot <= expiry_slot`: the signatures cover the payload, not the transaction, so anyone can submit a batch; the oracles declare a batch failed only after a slot past its `expiry_slot` is finalized, so a failed batch can never be paid next to the batch that replaces it
 - A neighboring `ed25519` verify instruction must be present (immediately before or after) and provide at least one signer pubkey
 - Extracted signer pubkeys must be deduplicated, all registered validators, and count `>= threshold`
+- Past `expiry_slot` (`Clock.slot > expiry_slot`, checked after the signers) the batch pays nothing: `last_batch_id = batch_id` is written, `BatchExpiredEvent { batch_id }` is emitted and the instruction succeeds, like a batch past its TTL on the EVM gateway. The signatures cover the payload, not the transaction, so anyone can submit a batch; the oracles declare a batch failed only after a slot past its `expiry_slot` is finalized, so a failed batch can never be paid next to the batch that replaces it
 - Each `TokenRegistry` PDA address verified before deserialisation
 - Each mint account key must match the `mints` argument at the same index
 - Each recipient wallet account must match `TransferItem.recipient` at the same transfer index

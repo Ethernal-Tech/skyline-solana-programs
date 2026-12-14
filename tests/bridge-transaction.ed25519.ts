@@ -270,7 +270,7 @@ describe("bridge-transaction ed25519 flow", () => {
       });
     }
 
-    const vs = await fixture.getValidatorSet();
+    const vs = await fixture.accounts.getValidatorSet(fixture.pdas.validatorSet());
     threshold = vs.threshold;
     vaultPDA = fixture.pdas.vault();
 
@@ -407,34 +407,77 @@ describe("bridge-transaction ed25519 flow", () => {
   });
 
   describe("expiry slot", () => {
-    const sendBatch = async (batchId: BN, amount: BN, expirySlot: bigint) => {
+    const sendBatch = async (
+      batchId: BN,
+      amount: BN,
+      expirySlot: bigint,
+      signers = validatorSigners.slice(0, threshold),
+      feeAmount = 0n
+    ) => {
       const transfers: TransferItem[] = [{ recipient, mintIndex: 0, amount }];
-      const msg = makeSignedPayload(batchId, transfers, [177], 0n, expirySlot);
-      const edIx = buildEd25519BatchIx(validatorSigners.slice(0, threshold), msg);
+      const msg = makeSignedPayload(batchId, transfers, [177], feeAmount, expirySlot);
+      const edIx = buildEd25519BatchIx(signers, msg);
       const bridgeIx = await buildBridgeIx(transfers, [mint], batchId);
       await sendTx([bridgeIx, edIx]);
     };
 
-    it("fails when the current slot is past the expiry slot", async () => {
+    const pastSlot = async () =>
+      BigInt(await provider.connection.getSlot("confirmed")) - 1n;
+
+    it("pays nothing past the expiry slot and uses up the batch id", async () => {
       const batchId = new BN(await fixture.nextBatchId());
       const recipientAta = getAssociatedTokenAddressSync(mint, recipient);
       const before = await fixture.tokenBalances.getBalance(recipientAta);
-      const expired = BigInt(await provider.connection.getSlot("confirmed")) - 1n;
+      const vaultBefore = await provider.connection.getBalance(fixture.pdas.vault());
+
+      await sendBatch(batchId, new BN(1000), await pastSlot(), undefined, 1_000n);
+
+      const after = await fixture.tokenBalances.getBalance(recipientAta);
+      expect(after.toString()).to.equal(before.toString());
+      expect(await provider.connection.getBalance(fixture.pdas.vault())).to.equal(vaultBefore);
+
+      const vs = await fixture.accounts.getValidatorSet(fixture.pdas.validatorSet());
+      expect(vs.lastBatchId.toString()).to.equal(batchId.toString());
+    });
+
+    it("rejects an expired batch whose batch id is used up", async () => {
+      const batchId = new BN(await fixture.nextBatchId());
+      const expired = await pastSlot();
+      await sendBatch(batchId, new BN(1000), expired);
 
       let threw = false;
       try {
         await sendBatch(batchId, new BN(1000), expired);
       } catch (e: any) {
         threw = true;
-        assertTxError(e, "BatchExpired", "past the signed expiry slot");
+        assertTxError(e, "InvalidBatchId", "InvalidBatchId");
+      }
+      expect(threw).to.equal(true);
+    });
+
+    it("rejects an expired batch below the signer threshold", async () => {
+      const batchId = new BN(await fixture.nextBatchId());
+      const lastBefore = (await fixture.accounts.getValidatorSet(fixture.pdas.validatorSet())).lastBatchId;
+
+      let threw = false;
+      try {
+        await sendBatch(
+          batchId,
+          new BN(1000),
+          await pastSlot(),
+          validatorSigners.slice(0, threshold - 1)
+        );
+      } catch (e: any) {
+        threw = true;
+        assertTxError(e, "InsufficientSigners", "InsufficientSigners");
       }
       expect(threw).to.equal(true);
 
-      const after = await fixture.tokenBalances.getBalance(recipientAta);
-      expect(after.toString()).to.equal(before.toString());
+      const vs = await fixture.accounts.getValidatorSet(fixture.pdas.validatorSet());
+      expect(vs.lastBatchId.toString()).to.equal(lastBefore.toString());
     });
 
-    it("passes when the expiry slot is still ahead", async () => {
+    it("pays when the expiry slot is still ahead", async () => {
       const batchId = new BN(await fixture.nextBatchId());
       const amount = new BN(4242);
       const recipientAta = getAssociatedTokenAddressSync(mint, recipient);

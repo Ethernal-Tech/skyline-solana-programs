@@ -11,9 +11,11 @@
 //!
 //! Validator consensus is enforced in a single call — no multi-round accumulation.
 //! The `batch_id` must strictly increase to prevent replay attacks.
-//! The batch must execute by the signed `expiry_slot`: the signatures cover the payload, not the
-//! transaction, so anyone can resubmit a batch, and without the expiry a batch the oracles
-//! declared failed could still be paid next to the batch that replaces it.
+//! The batch pays out only up to the signed `expiry_slot`: the signatures cover the payload, not
+//! the transaction, so anyone can resubmit a batch, and without the expiry a batch the oracles
+//! declared failed could still be paid next to the batch that replaces it. A batch past its
+//! expiry pays nothing, uses up its `batch_id` and emits `BatchExpiredEvent`, like a batch past
+//! its TTL on the EVM gateway, so the relayer does not keep resubmitting it.
 //!
 //! ## Branch types
 //!
@@ -218,7 +220,6 @@ impl<'info> BridgeTransaction<'info> {
     ///
     /// # Errors
     /// * `InvalidBatchId`           - `batch_id` ≤ `last_batch_id` (caught by constraint)
-    /// * `BatchExpired`             - The current slot is past the signed `expiry_slot`
     /// * `InvalidTransferCount`     - No transfers provided
     /// * `InvalidMintList`          - Token-id list empty, or longer than `transfers`
     /// * `InvalidAmount`            - Any transfer amount is zero
@@ -237,12 +238,13 @@ impl<'info> BridgeTransaction<'info> {
     /// * `CpiNotAllowed`            - This instruction is called through CPI
     ///
     /// # Process Flow
-    /// 1.  Validate transfer count (≥ 1), `batch_id` and `expiry_slot`
+    /// 1.  Validate transfer count (≥ 1) and `batch_id`
     /// 2.  Validate all mint_index values and amounts per transfer
     /// 3.  Compute section offsets, validate total remaining_accounts count
     /// 4.  Slice remaining_accounts into 6 typed sections
     /// 5.  Slice token/mint sections from remaining_accounts
-    /// 6.  Validate and collect validator signers, check threshold
+    /// 6.  Validate and collect validator signers, check threshold; past `expiry_slot`, use up
+    ///     `batch_id`, emit BatchExpiredEvent and stop
     /// 7.  Slice and validate TokenRegistry PDAs (positional, address-verified)
     /// 8.  For each transfer:
     ///       a. Validate recipient ATA and vault ATA addresses (positional)
@@ -269,11 +271,6 @@ impl<'info> BridgeTransaction<'info> {
         require!(
             ctx.accounts.validator_set.last_batch_id < signed_payload.batch_id,
             CustomError::InvalidBatchId
-        );
-
-        require!(
-            Clock::get()?.slot <= signed_payload.expiry_slot,
-            CustomError::BatchExpired
         );
 
         // ── 2. Validate per-receiver fields and derive token IDs / transfers ─────
@@ -344,6 +341,19 @@ impl<'info> BridgeTransaction<'info> {
             (pubkeys.len() as u8) >= validator_set.threshold,
             CustomError::InsufficientSigners
         );
+
+        // Past the expiry slot the oracles may already have declared the batch failed, so it pays
+        // nothing. Its batch_id is used up only after the signatures are checked: otherwise
+        // anyone could block every later batch by sending a high batch_id.
+        if Clock::get()?.slot > signed_payload.expiry_slot {
+            emit_cpi!(BatchExpiredEvent {
+                batch_id: signed_payload.batch_id,
+            });
+
+            validator_set.last_batch_id = signed_payload.batch_id;
+
+            return Ok(());
+        }
 
         // ── 6. Load and validate TokenRegistry PDAs ──────────────────────────────
         //
