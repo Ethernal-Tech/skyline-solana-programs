@@ -11,6 +11,11 @@
 //!
 //! Validator consensus is enforced in a single call — no multi-round accumulation.
 //! The `batch_id` must strictly increase to prevent replay attacks.
+//! The batch pays out only up to the signed `expiry_slot`: the signatures cover the payload, not
+//! the transaction, so anyone can resubmit a batch, and without the expiry a batch the oracles
+//! declared failed could still be paid next to the batch that replaces it. A batch past its
+//! expiry pays nothing, uses up its `batch_id` and emits `BatchExpiredEvent`, like a batch past
+//! its TTL on the EVM gateway, so the relayer does not keep resubmitting it.
 //!
 //! ## Branch types
 //!
@@ -89,13 +94,16 @@ pub struct BridgingTxReceiver {
 ///
 /// Binary layout matches `sendtx.SolanaPayload` (`gagliardetto/binary` bin encoding):
 /// `blockhash` ([u8;32]), `receivers` (uvarint-prefixed vec),
-/// `fee_amount` (u64 LE), `batch_id` (u64 LE).
+/// `fee_amount` (u64 LE), `batch_id` (u64 LE), `expiry_slot` (u64 LE).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SolanaPayload {
     pub blockhash: [u8; 32],
     pub receivers: Vec<BridgingTxReceiver>,
     pub fee_amount: u64,
     pub batch_id: u64,
+    /// Last slot in which the batch can execute. The oracles declare the batch failed only
+    /// after a later slot is finalized, so a batch they gave up on can never be paid.
+    pub expiry_slot: u64,
 }
 
 /// Result of parsing the neighboring ed25519 verify instruction.
@@ -163,7 +171,8 @@ pub struct BridgeTransaction<'info> {
     /// Associated token program — required for ATA creation CPIs.
     pub associated_token_program: Program<'info, AssociatedToken>,
 
-    /// Instructions sysvar used to read and validate the preceding ed25519 ix.
+    /// Instructions sysvar used to read and validate the preceding ed25519 ix, and to reject
+    /// other instructions of this program in the transaction.
     /// CHECK: Address-constrained to the instructions sysvar.
     #[account(address = anchor_lang::solana_program::sysvar::instructions::ID)]
     pub instructions: UncheckedAccount<'info>,
@@ -225,14 +234,17 @@ impl<'info> BridgeTransaction<'info> {
     /// * `InvalidTokenAccount`      - A recipient ATA address doesn't match derived value
     /// * `InvalidVault`             - A vault ATA address doesn't match derived value
     /// * `InsufficientVaultLamports` - A native-SOL transfer would drop the vault PDA below rent-exempt
+    /// * `MultipleProgramInstructions` - Another instruction of this program is in the transaction
+    /// * `CpiNotAllowed`            - This instruction is called through CPI
     ///
     /// # Process Flow
-    /// 1.  Validate transfer count (≥ 1) and token-id list bounds
+    /// 1.  Validate transfer count (≥ 1) and `batch_id`
     /// 2.  Validate all mint_index values and amounts per transfer
     /// 3.  Compute section offsets, validate total remaining_accounts count
     /// 4.  Slice remaining_accounts into 6 typed sections
     /// 5.  Slice token/mint sections from remaining_accounts
-    /// 6.  Validate and collect validator signers, check threshold
+    /// 6.  Validate and collect validator signers, check threshold; past `expiry_slot`, use up
+    ///     `batch_id`, emit BatchExpiredEvent and stop
     /// 7.  Slice and validate TokenRegistry PDAs (positional, address-verified)
     /// 8.  For each transfer:
     ///       a. Validate recipient ATA and vault ATA addresses (positional)
@@ -242,6 +254,8 @@ impl<'info> BridgeTransaction<'info> {
     /// 10. Emit BatchTransactionExecutedEvent
     /// 11. Advance validator_set.last_batch_id
     pub fn process_instruction(ctx: Context<'_, '_, 'info, 'info, Self>) -> Result<()> {
+        require_single_program_instruction(&ctx.accounts.instructions.to_account_info())?;
+
         // Validator pubkeys and signed payload are sourced from the neighboring ed25519 ix.
         let ed25519_batch = verify_ed25519_batch(&ctx.accounts.instructions.to_account_info())?;
         let pubkeys = ed25519_batch.signers;
@@ -327,6 +341,19 @@ impl<'info> BridgeTransaction<'info> {
             (pubkeys.len() as u8) >= validator_set.threshold,
             CustomError::InsufficientSigners
         );
+
+        // Past the expiry slot the oracles may already have declared the batch failed, so it pays
+        // nothing. Its batch_id is used up only after the signatures are checked: otherwise
+        // anyone could block every later batch by sending a high batch_id.
+        if Clock::get()?.slot > signed_payload.expiry_slot {
+            emit_cpi!(BatchExpiredEvent {
+                batch_id: signed_payload.batch_id,
+            });
+
+            validator_set.last_batch_id = signed_payload.batch_id;
+
+            return Ok(());
+        }
 
         // ── 6. Load and validate TokenRegistry PDAs ──────────────────────────────
         //
@@ -756,6 +783,7 @@ fn parse_solana_payload(data: &[u8]) -> Result<SolanaPayload> {
 
     let fee_amount = reader.read_u64()?;
     let batch_id = reader.read_u64()?;
+    let expiry_slot = reader.read_u64()?;
     reader.ensure_eof()?;
 
     Ok(SolanaPayload {
@@ -763,5 +791,6 @@ fn parse_solana_payload(data: &[u8]) -> Result<SolanaPayload> {
         receivers,
         fee_amount,
         batch_id,
+        expiry_slot,
     })
 }
