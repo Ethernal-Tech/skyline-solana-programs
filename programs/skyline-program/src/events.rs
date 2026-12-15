@@ -24,6 +24,16 @@ pub struct TransactionExecutedEvent {
     pub fee: u64,
 }
 
+/// Event emitted when a validator-signed batch arrives after its signed `expiry_slot`.
+///
+/// The batch pays nothing; its `batch_id` is used up so the batch can never run again, like a
+/// batch past its TTL on the EVM gateway.
+#[event]
+pub struct BatchExpiredEvent {
+    /// The batch ID of the expired batch
+    pub batch_id: u64,
+}
+
 /// Event emitted when the validator set is successfully updated.
 ///
 /// This event is emitted after a validator set change proposal has received
