@@ -1,0 +1,201 @@
+# Same build as ./dockerfile, with every tool moved to its latest stable release
+# (checked 2026-12-17). Build with:
+#   docker build -f dockerfile.latest -t skyline-program:latest .
+#
+# The program crates are NOT bumped here: programs/skyline-program/Cargo.toml
+# still pins anchor-lang / anchor-spl 0.32.1. Anchor CLI 1.2.2 prints a version
+# mismatch warning for that and carries on.
+#
+# No program keypair goes into this image. The program ID is compiled in from
+# declare_id! in programs/skyline-program/src/lib.rs; the build checks that it
+# equals PROGRAM_ID below. Upgrading the deployed program needs only its
+# upgrade authority, e.g.:
+#   solana program deploy skyline_program.so \
+#     --program-id 6R9GdZEpwBFTicsZCqN7e7P4gqoKDTdiDQSceJz5pGHY \
+#     --upgrade-authority <authority-keypair.json>
+# (or write-buffer + upgrade through a multisig).
+
+FROM ubuntu:26.04 AS builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+ENV TZ=UTC
+
+# ── Versions ─────────────────────────────────────────────────────────────────
+# Rust stable              https://static.rust-lang.org/dist/channel-rust-stable.toml
+# Agave (Solana CLI)       https://github.com/anza-xyz/agave/releases/tag/v4.5.0
+# cargo-build-sbf          https://github.com/anza-xyz/cargo-build-sbf/releases/tag/cargo-build-sbf%40v4.6.0
+# Platform tools           https://github.com/anza-xyz/platform-tools/releases/tag/v1.58
+# Anchor CLI               https://github.com/solana-foundation/anchor/releases/tag/v1.2.2
+# Node.js LTS              https://nodejs.org/dist/index.json
+ARG RUST_VERSION=1.100.1
+ARG AGAVE_VERSION=v4.5.0
+ARG CARGO_BUILD_SBF_VERSION=4.6.0
+ARG PLATFORM_TOOLS_VERSION=v1.58
+ARG ANCHOR_VERSION=v1.2.2
+ARG NODE_MAJOR=26
+
+# SBPF target architecture for the program ELF. Must stay in sync with what the
+# deployed cluster's loader accepts; v0 binaries are rejected on deploy/upgrade.
+ARG SBF_ARCH=v3
+
+# Program ID the build must produce. Fails the build if declare_id!, Anchor.toml
+# or the generated IDL say anything else.
+ARG PROGRAM_ID=6R9GdZEpwBFTicsZCqN7e7P4gqoKDTdiDQSceJz5pGHY
+
+# ── System dependencies ──────────────────────────────────────────────────────
+RUN apt-get update && apt-get install -y \
+    curl \
+    git \
+    wget \
+    bzip2 \
+    build-essential \
+    pkg-config \
+    libudev-dev \
+    llvm \
+    clang \
+    libssl-dev \
+    ca-certificates \
+    tzdata \
+    --no-install-recommends && \
+    rm -rf /var/lib/apt/lists/*
+
+# ── Install rustup + Rust ${RUST_VERSION} ────────────────────────────────────
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:$PATH
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+    sh -s -- -y --no-modify-path --profile minimal --default-toolchain ${RUST_VERSION} && \
+    rustup component add rustfmt clippy
+
+# ── Install Agave (Solana CLI) ${AGAVE_VERSION} ──────────────────────────────
+ENV SOLANA_INSTALL_DIR=/usr/local/solana
+
+RUN mkdir -p ${SOLANA_INSTALL_DIR} && \
+    curl -fsSL "https://github.com/anza-xyz/agave/releases/download/${AGAVE_VERSION}/solana-release-x86_64-unknown-linux-gnu.tar.bz2" \
+    -o /tmp/agave.tar.bz2 && \
+    tar -xjf /tmp/agave.tar.bz2 -C ${SOLANA_INSTALL_DIR} --strip-components=1 && \
+    rm /tmp/agave.tar.bz2
+
+ENV PATH="${SOLANA_INSTALL_DIR}/bin:$PATH"
+
+# ── Install cargo-build-sbf ${CARGO_BUILD_SBF_VERSION} ───────────────────────
+# Since Agave 4.5.0 the release tarball no longer ships cargo-build-sbf /
+# cargo-test-sbf (see the Agave CHANGELOG); they are a separate crate now.
+# No prebuilt binaries are published, so build from crates.io.
+RUN cargo install cargo-build-sbf --version ${CARGO_BUILD_SBF_VERSION} --locked
+
+# ── Verify Agave installed correctly ─────────────────────────────────────────
+RUN solana --version && solana-keygen --version && cargo-build-sbf --version
+
+# ── Verify the pinned toolchain can target ${SBF_ARCH} ───────────────────────
+# The possible-values list wraps across lines in --help, hence the tr.
+# If this fails, bump CARGO_BUILD_SBF_VERSION to a release that lists it.
+RUN cargo-build-sbf --help | tr '\n' ' ' | grep -qE "possible values:[^]]*\b${SBF_ARCH}\b" || \
+    (echo "ERROR: cargo-build-sbf ${CARGO_BUILD_SBF_VERSION} does not support --arch ${SBF_ARCH}" && exit 1)
+
+# ── Install Node.js ${NODE_MAJOR} LTS + Yarn ─────────────────────────────────
+RUN curl -fsSL https://deb.nodesource.com/setup_${NODE_MAJOR}.x | bash - && \
+    apt-get install -y nodejs && \
+    npm install -g yarn && \
+    rm -rf /var/lib/apt/lists/*
+
+# ── Install Anchor CLI ${ANCHOR_VERSION} ─────────────────────────────────────
+RUN cargo install --git https://github.com/solana-foundation/anchor \
+    anchor-cli --tag ${ANCHOR_VERSION} --locked && \
+    anchor --version
+
+# ── Working directory ────────────────────────────────────────────────────────
+WORKDIR /app
+
+# ── Copy dependency files (layer caching) ────────────────────────────────────
+COPY Anchor.toml ./
+COPY Cargo.toml ./
+COPY Cargo.lock ./
+COPY rust-toolchain.toml ./
+COPY package.json ./
+COPY yarn.lock ./
+COPY tsconfig.json ./
+
+# rust-toolchain.toml in the repo pins Rust 1.89.0. This overrides it so the
+# host-side steps (the IDL build) also run on ${RUST_VERSION}.
+ENV RUSTUP_TOOLCHAIN=${RUST_VERSION}
+
+# ── Copy program source ──────────────────────────────────────────────────────
+COPY programs/ ./programs/
+COPY tests/ ./tests/
+
+# ── Install JS dependencies ──────────────────────────────────────────────────
+RUN yarn install --frozen-lockfile
+
+# Nothing from program_build/ is copied: no keypair (see the header), and
+# mpl_token_metadata.so is only used by `anchor test` (Anchor.toml
+# [[test.genesis]]), which this image does not run.
+
+# ── Verify Program ID in the source ──────────────────────────────────────────
+RUN echo ">>> PROGRAM ID expected: ${PROGRAM_ID}"; \
+    if ! grep -qE "^declare_id!\(\"${PROGRAM_ID}\"\);" programs/skyline-program/src/lib.rs; then \
+        echo "ERROR: declare_id! in lib.rs is not ${PROGRAM_ID}:"; \
+        grep -n 'declare_id!' programs/skyline-program/src/lib.rs; exit 1; \
+    fi; \
+    if ! grep -qE "^skyline_program[[:space:]]*=[[:space:]]*\"${PROGRAM_ID}\"" Anchor.toml; then \
+        echo "ERROR: Anchor.toml program ID is not ${PROGRAM_ID}:"; \
+        grep -n '^skyline_program' Anchor.toml; exit 1; \
+    fi
+
+# ── Build ────────────────────────────────────────────────────────────────────
+# Anchor 1.x passes --tools-version and --arch to cargo-build-sbf itself (its
+# defaults are v1.57 and v3), so they are Anchor flags here, not args after `--`.
+# --ignore-keys: without it Anchor compares declare_id! against
+#   target/deploy/skyline_program-keypair.json and, as there is none, creates a
+#   random one just to do so.
+# cargo-build-sbf still writes a random keypair to target/deploy/ whenever none
+# exists, and has no flag to stop it. It is deleted in this same step so it
+# never lands in an image layer; its address is not the program ID.
+# The IDL is built separately, as in ./dockerfile.
+RUN anchor build --no-idl --ignore-keys \
+        --arch ${SBF_ARCH} \
+        --tools-version ${PLATFORM_TOOLS_VERSION} && \
+    find target -name '*-keypair.json' -print -delete
+
+# ── Build the IDL + TypeScript types (same artifacts `anchor build` emits) ───
+RUN mkdir -p target/idl target/types && \
+    anchor idl build \
+        -o target/idl/skyline_program.json \
+        -t target/types/skyline_program.ts
+
+# ── Verify the produced ELF really is ${SBF_ARCH} ────────────────────────────
+# Assert on the artifact, not just on what the toolchain claims to support:
+#   e_machine - a BPF/SBF object at all. Agave 4.x emits EM_BPF, which binutils
+#               prints as "Linux BPF"; 3.x emitted EM_SBF, printed as 0x107.
+#   e_flags   - the SBPF version number: v0 -> 0x0, v3 -> 0x3. Under EM_BPF,
+#               binutils appends ", CPU Version: N", hence no end-of-line anchor.
+# A silently-v0 binary builds fine here but is rejected by the loader on deploy
+# and on upgrade.
+RUN readelf -h target/deploy/skyline_program.so | grep -E "Machine:|Flags:" && \
+    readelf -h target/deploy/skyline_program.so | grep -qE "Machine:[[:space:]]+(Linux BPF|.*0x107)" && \
+    readelf -h target/deploy/skyline_program.so | grep -qE "Flags:[[:space:]]+0x${SBF_ARCH#v}([^0-9a-fA-F]|$)" || \
+    (echo "ERROR: skyline_program.so is not an SBPF ${SBF_ARCH} object" && exit 1)
+
+# ── Verify the program ID in the built IDL, and that no keypair is left ──────
+# The IDL "address" is generated from declare_id! during the IDL build.
+RUN if ! grep -qE "\"address\":[[:space:]]*\"${PROGRAM_ID}\"" target/idl/skyline_program.json; then \
+        echo "ERROR: IDL address is not ${PROGRAM_ID}:"; \
+        grep -m1 -E '"address"' target/idl/skyline_program.json; exit 1; \
+    fi; \
+    if [ -n "$(find target -name '*-keypair.json')" ]; then \
+        echo "ERROR: a keypair is left in target/:"; \
+        find target -name '*-keypair.json'; exit 1; \
+    fi; \
+    echo ">>> IDL address: ${PROGRAM_ID}; no keypair in image"
+
+# Artifacts at:
+#   /app/target/deploy/skyline_program.so
+#   /app/target/idl/skyline_program.json
+#   /app/target/types/skyline_program.ts
+
+# ── Runtime export directory (mount from host as /artifacts) ─────────────────
+RUN mkdir -p /artifacts
+
+# ── Default runtime: export build artifacts to mounted /artifacts ────────────
+CMD ["sh", "-c", "set -e; cp /app/target/deploy/skyline_program.so /artifacts/; cp /app/target/idl/skyline_program.json /artifacts/; cp /app/target/types/skyline_program.ts /artifacts/; echo 'Exported artifacts to /artifacts'"]
