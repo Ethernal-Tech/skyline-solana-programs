@@ -17,15 +17,16 @@
 # SSM Parameter Store with the standard AWS credential chain.
 #
 # Build:
-#   docker build -f dockerfile.upgrade -t skyline-upgrade:latest .
+#   docker build -f dockerfile.upgrade -t skyline-upgrade:latest "$(mktemp -d)"
 # Every build re-resolves the branch head; it rebuilds apex-bridge only when the
 # branch has moved. Another branch, tag or commit:
 #   docker build -f dockerfile.upgrade --build-arg APEX_BRIDGE_REF=<ref> ...
 # The built commit is printed by `apex-bridge version` inside the image.
 # Run: use scripts/upgrade-program-docker.sh, which mounts the files for you.
 #
-# No key is copied into this image; .dockerignore is irrelevant because the
-# build copies nothing from the build context.
+# Nothing is copied from the build context, so build with an empty one (as above
+# and in the wrapper): the repo is then never sent to the daemon. No key is in
+# this image.
 
 # ── Versions ─────────────────────────────────────────────────────────────────
 # apex-bridge branch (or tag / commit) to build
@@ -49,7 +50,9 @@ ADD --keep-git-dir=true ${APEX_BRIDGE_REPO}#${APEX_BRIDGE_REF} /src
 WORKDIR /src
 
 # Same ldflags as apex-bridge's `make build`.
-RUN go build -trimpath -o /out/apex-bridge -ldflags="\
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    go build -trimpath -o /out/apex-bridge -ldflags="\
         -X 'github.com/Ethernal-Tech/apex-bridge/versioning.Commit=$(git rev-parse HEAD)' \
         -X 'github.com/Ethernal-Tech/apex-bridge/versioning.Branch=${APEX_BRIDGE_REF}' \
         -X 'github.com/Ethernal-Tech/apex-bridge/versioning.BuildTime=$(date -u)'" \

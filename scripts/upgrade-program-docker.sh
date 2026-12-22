@@ -16,17 +16,22 @@
 # Wrapper-only options (not passed to apex-bridge):
 #   --image NAME      image to run (default: $SKYLINE_UPGRADE_IMAGE or skyline-upgrade:latest)
 #   --build           (re)build the image from dockerfile.upgrade before running, picking up
-#                     the latest apex-bridge feat/skyline commit (without it, an existing
-#                     image is reused as is)
-#   --aws-dir DIR     AWS config dir to mount read-only (default: ~/.aws, when it exists)
+#                     the latest apex-bridge feat/skyline commit. Without it an existing image
+#                     is reused as is; the apex-bridge commit it holds is printed on every run.
+#   --aws-dir DIR     AWS config dir to mount read-only with --key-config (default: ~/.aws)
 #   --no-aws-dir      do not mount any AWS config dir
 #
-# AWS secrets manager (--key-config with "type": "aws-ssm"): the admin key is read from SSM
-# Parameter Store at <extra.ssm-parameter-path>/<name>/other_solana_admin (see README). Credentials
-# come from the usual AWS chain: AWS_* environment variables set in this shell are forwarded by
-# name (values never appear on the docker command line), ~/.aws is mounted read-only (use
-# AWS_PROFILE to pick a profile), and the container uses host networking so an EC2 instance
-# role (IMDS) works too.
+# AWS (--key-config with "type": "aws-ssm"): the admin key is read from SSM Parameter Store
+# at <extra.ssm-parameter-path>/<name>/other_solana_admin. AWS credentials are passed to the
+# container only when --key-config is given: the AWS_* variables listed below, if set in this
+# shell, are forwarded by name (values never appear on the docker command line), ~/.aws is
+# mounted read-only (pick a profile with AWS_PROFILE), and host networking lets an EC2
+# instance role (IMDS) work. Not supported inside the image: credential_process and other
+# helpers that need a program from the host, and *_FILE variables pointing at host paths.
+#
+# Supported setup: Linux with a rootful Docker daemon. The container runs as the calling
+# uid so 0600 keypair files stay readable; rootless Docker or Podman remap that uid, and
+# Docker Desktop has no real host networking.
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -56,7 +61,10 @@ mount_file() {
     [[ -f "${host_path}" ]] || die "--${flag}: file not found: ${host_path}"
     [[ -r "${host_path}" ]] || die "--${flag}: file not readable: ${host_path}"
     host_path="$(cd "$(dirname "${host_path}")" && pwd)/$(basename "${host_path}")"
-    local container_path="/inputs/${flag}/$(basename "${host_path}")"
+    # --mount takes comma-separated options; a comma in the path would inject one.
+    [[ "${host_path}" != *,* ]] || die "--${flag}: path must not contain a comma: ${host_path}"
+    local container_path
+    container_path="/inputs/${flag}/$(basename "${host_path}")"
     docker_args+=(--mount "type=bind,source=${host_path},target=${container_path},readonly")
     cmd_args+=("--${flag}" "${container_path}")
 }
@@ -70,6 +78,7 @@ while [[ $# -gt 0 ]]; do
         --aws-dir)     [[ $# -gt 0 ]] || die "--aws-dir needs a value"; aws_dir="$1"; aws_dir_explicit=true; shift ;;
         --aws-dir=*)   aws_dir="${arg#*=}"; aws_dir_explicit=true ;;
         --no-aws-dir)  mount_aws=false ;;
+        -h)            cmd_args+=("--help") ;;
         --*=*)
             name="${arg%%=*}"; name="${name#--}"; value="${arg#*=}"
             [[ "${name}" == "key-config" ]] && using_key_config=true
@@ -92,12 +101,25 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if ${aws_dir_explicit} && ! ${using_key_config}; then
+    die "--aws-dir is only used with --key-config"
+fi
+
 command -v docker > /dev/null || die "docker is not installed"
 
 if ${build_image} || ! docker image inspect "${image}" > /dev/null 2>&1; then
     echo ">>> building ${image} from dockerfile.upgrade" >&2
-    docker build -f "${repo_dir}/dockerfile.upgrade" -t "${image}" "${repo_dir}"
+    # The image is built from git and the network only; an empty context keeps the repo
+    # (and anything else in it) from being sent to the daemon.
+    empty_ctx="$(mktemp -d)"
+    build_status=0
+    docker build -f "${repo_dir}/dockerfile.upgrade" -t "${image}" "${empty_ctx}" || build_status=$?
+    rmdir "${empty_ctx}"
+    [[ ${build_status} -eq 0 ]] || die "docker build failed (exit ${build_status})"
 fi
+
+echo ">>> ${image}: $(docker run --rm --entrypoint apex-bridge "${image}" version 2>/dev/null \
+    | awk -F' *= *' '/Git branch|Commit hash|Build time/ {printf "%s=%s  ", $1, $2}')" >&2
 
 # Run as the calling user so 0600 keypair files stay readable; HOME is a tmpfs since that
 # uid has no home in the image. The root filesystem is read-only.
@@ -113,22 +135,23 @@ docker_args+=(
 )
 [[ -t 0 && -t 1 ]] && docker_args+=(-it)
 
-# AWS credentials: forward by name only, so values are not on the docker command line.
-for var in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION \
-           AWS_DEFAULT_REGION AWS_PROFILE AWS_SDK_LOAD_CONFIG AWS_EC2_METADATA_DISABLED; do
-    [[ -n "${!var:-}" ]] && docker_args+=(-e "${var}")
-done
-
-if ${mount_aws}; then
-    aws_dir="${aws_dir/#\~/${HOME}}"
-    if [[ -d "${aws_dir}" ]]; then
-        docker_args+=(--mount "type=bind,source=$(cd "${aws_dir}" && pwd),target=/work/.aws,readonly")
-    elif ${aws_dir_explicit}; then
-        die "--aws-dir: directory not found: ${aws_dir}"
-    fi
-fi
-
+# AWS credentials reach the container only when the admin key comes from a secrets manager.
 if ${using_key_config}; then
+    for var in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_REGION \
+               AWS_DEFAULT_REGION AWS_PROFILE AWS_SDK_LOAD_CONFIG AWS_ENDPOINT_URL \
+               AWS_ROLE_ARN AWS_ROLE_SESSION_NAME AWS_EC2_METADATA_DISABLED; do
+        [[ -n "${!var:-}" ]] && docker_args+=(-e "${var}")
+    done
+
+    if ${mount_aws}; then
+        aws_dir="${aws_dir/#\~/${HOME}}"
+        if [[ -d "${aws_dir}" ]]; then
+            docker_args+=(--mount "type=bind,source=$(cd "${aws_dir}" && pwd),target=/work/.aws,readonly")
+        elif ${aws_dir_explicit}; then
+            die "--aws-dir: directory not found: ${aws_dir}"
+        fi
+    fi
+
     echo ">>> admin key from secrets manager config (AWS: env vars, ${aws_dir} or instance role)" >&2
 fi
 
