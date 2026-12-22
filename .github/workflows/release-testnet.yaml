@@ -1,0 +1,172 @@
+name: Release testnet program
+
+# Every push to testnet builds the program with dockerfile.latest (Agave 4.5.0,
+# SBPF v3, program ID checked) and publishes a GitHub pre-release with:
+#   skyline_program.so    the program to deploy / upgrade
+#   skyline_program.json  its IDL
+#   SHA256SUMS.txt        checksums of both
+# plus a signed build provenance attestation for the .so and the IDL:
+#   gh attestation verify skyline_program.so --repo Ethernal-Tech/skyline-solana-programs \
+#     --signer-workflow Ethernal-Tech/skyline-solana-programs/.github/workflows/release-testnet.yaml \
+#     --source-ref refs/heads/testnet
+# Tag: testnet-v<Cargo.toml version>-<short commit>, e.g. testnet-v2.0.0-8ee69d9.
+#
+# The build runs with a read-only token; only the publish job can write. Its
+# guards live in scripts/release-publish.sh (tested by scripts/test-release-publish.sh):
+# a tag already on another commit fails, lookup errors fail closed, and a re-run
+# for a commit that already has a release only refreshes the notes, failing if
+# the rebuilt files differ from the published SHA256SUMS.txt (nothing proves the
+# build is byte-reproducible), so a published binary is never replaced.
+
+on:
+  push:
+    branches:
+      - testnet
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-testnet-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build program
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    # Release only from testnet; a manual run started on any other ref is skipped.
+    if: github.ref == 'refs/heads/testnet'
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The builder image is ~7 GB; the default runner disk is tight for it plus the build cache.
+      # Runs before Buildx is set up, so only the runner's preinstalled images and
+      # build cache are removed; the gha build cache lives on GitHub, not on this disk.
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          docker system prune --all --force --volumes
+          df -h /
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build with dockerfile.latest
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: dockerfile.latest
+          tags: skyline-program:ci
+          load: true
+          cache-from: type=gha,scope=dockerfile-latest
+          cache-to: type=gha,scope=dockerfile-latest,mode=max
+
+      - name: Extract artifacts
+        run: |
+          mkdir -p dist
+          cid=$(docker create skyline-program:ci)
+          docker cp "$cid:/app/target/deploy/skyline_program.so" dist/
+          docker cp "$cid:/app/target/idl/skyline_program.json" dist/
+          docker rm "$cid"
+          (cd dist && sha256sum skyline_program.so skyline_program.json > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Check artifacts and prepare release
+        id: meta
+        run: |
+          version=$(grep -m1 -E '^version[[:space:]]*=' programs/skyline-program/Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
+          idl_version=$(jq -r '.metadata.version' dist/skyline_program.json)
+          program_id=$(jq -r '.address' dist/skyline_program.json)
+          if [ "$version" != "$idl_version" ]; then
+            echo "::error::Cargo.toml version $version != IDL version $idl_version"; exit 1
+          fi
+
+          # dockerfile.latest already asserts this; checked again on the file being published.
+          elf_header=$(readelf -h dist/skyline_program.so | grep -E 'Machine:|Flags:')
+          echo "$elf_header"
+          echo "$elf_header" | grep -qE 'Flags:[[:space:]]+0x3([^0-9a-fA-F]|$)' || {
+            echo "::error::skyline_program.so is not SBPF v3"; exit 1; }
+
+          short_sha=${GITHUB_SHA::7}
+          tag="testnet-v${version}-${short_sha}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "Testnet build of skyline-program **${version}** from \`${GITHUB_SHA}\` (branch \`${GITHUB_REF_NAME}\`)."
+            echo
+            echo "- Program ID: \`${program_id}\`"
+            echo "- Built with \`dockerfile.latest\` (Agave 4.5.0, SBPF v3)"
+            echo "- Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "- Verify: \`gh attestation verify skyline_program.so --repo ${GITHUB_REPOSITORY} --signer-workflow ${GITHUB_REPOSITORY}/.github/workflows/release-testnet.yaml --source-ref refs/heads/testnet\`"
+            echo
+            echo '```'
+            echo "$elf_header"
+            echo
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } > dist/notes.md
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: skyline-program
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the tag and the release
+      id-token: write # sign the provenance attestation
+      attestations: write # store it
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.build.outputs.tag }}
+      DIST: dist
+
+    steps:
+      - name: Checkout publish script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/release-publish.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Download artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: skyline-program
+          path: dist
+
+      # Tag on another commit, lookup errors, or a published release with other
+      # files: fail here, before anything is signed or published.
+      - name: Check tag and existing release
+        id: check
+        run: scripts/release-publish.sh check
+
+      # Before publishing, so a public release never lacks its attestation.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/skyline_program.so
+            dist/skyline_program.json
+
+      - name: Publish release
+        env:
+          MODE: ${{ steps.check.outputs.mode }}
+        run: scripts/release-publish.sh publish

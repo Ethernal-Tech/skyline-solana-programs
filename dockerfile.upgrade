@@ -1,0 +1,106 @@
+# syntax=docker/dockerfile:1
+# Runs the program upgrade exactly as apex-bridge does it, inside a container
+# with a known Solana CLI, so the host's solana / agave versions no longer matter.
+#
+# The image contains the real apex-bridge binary, built from the head of its
+# APEX_BRIDGE_REF branch (feat/skyline), and Agave ${AGAVE_VERSION}'s `solana`
+# CLI. Its
+# entrypoint is `apex-bridge deploy-solana upgrade-program`, which:
+#   1. reads the on-chain program config and checks that the admin key is its
+#      authority and that the new version is not lower than the current one,
+#   2. runs `solana program deploy --program-id ... --upgrade-authority ...`,
+#   3. sends update_program_version signed by the admin key and waits for
+#      finalization.
+#
+# Keys come either from mounted keypair files (--admin-key) or from a secrets
+# manager config (--key-config); the aws-ssm type reads the admin key from AWS
+# SSM Parameter Store with the standard AWS credential chain.
+#
+# Build:
+#   docker build -f dockerfile.upgrade -t skyline-upgrade:latest "$(mktemp -d)"
+# Every build re-resolves the branch head; it rebuilds apex-bridge only when the
+# branch has moved. Another branch, tag or commit:
+#   docker build -f dockerfile.upgrade --build-arg APEX_BRIDGE_REF=<ref> ...
+# The built commit is printed by `apex-bridge version` inside the image.
+# Run: use scripts/upgrade-program-docker.sh, which mounts the files for you.
+#
+# Nothing is copied from the build context, so build with an empty one (as above
+# and in the wrapper): the repo is then never sent to the daemon. No key is in
+# this image.
+
+# ── Versions ─────────────────────────────────────────────────────────────────
+# apex-bridge branch (or tag / commit) to build
+ARG APEX_BRIDGE_REPO=https://github.com/Ethernal-Tech/apex-bridge.git
+ARG APEX_BRIDGE_REF=feat/skyline
+# Agave (Solana CLI)  https://github.com/anza-xyz/agave/releases/tag/v4.5.0
+ARG AGAVE_VERSION=v4.5.0
+ARG AGAVE_SHA256=cac2dbc6ac279d0742baa5750d6ce09fded5fbac18409afce862ff97b56ceb5f
+
+# ── Stage 1: build apex-bridge ───────────────────────────────────────────────
+# Go version comes from apex-bridge's go.mod (go 1.27.5).
+FROM golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS apex-bridge
+
+ARG APEX_BRIDGE_REPO
+ARG APEX_BRIDGE_REF
+
+# ADD of a git URL, unlike RUN git fetch, is re-resolved by BuildKit on every
+# build, so a new commit on the branch is never hidden by the layer cache.
+# .git is kept for the Commit ldflag below.
+ADD --keep-git-dir=true ${APEX_BRIDGE_REPO}#${APEX_BRIDGE_REF} /src
+WORKDIR /src
+
+# Same ldflags as apex-bridge's `make build`.
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    go build -trimpath -o /out/apex-bridge -ldflags="\
+        -X 'github.com/Ethernal-Tech/apex-bridge/versioning.Commit=$(git rev-parse HEAD)' \
+        -X 'github.com/Ethernal-Tech/apex-bridge/versioning.Branch=${APEX_BRIDGE_REF}' \
+        -X 'github.com/Ethernal-Tech/apex-bridge/versioning.BuildTime=$(date -u)'" \
+        main.go && \
+    /out/apex-bridge deploy-solana upgrade-program --help > /dev/null && \
+    echo ">>> apex-bridge ${APEX_BRIDGE_REF} at $(git rev-parse HEAD)"
+
+# ── Stage 2: Agave ${AGAVE_VERSION} solana CLI ──────────────────────────────
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd AS agave
+
+ARG AGAVE_VERSION
+ARG AGAVE_SHA256
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends curl ca-certificates bzip2 && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN curl -fsSL -o /tmp/agave.tar.bz2 \
+        "https://github.com/anza-xyz/agave/releases/download/${AGAVE_VERSION}/solana-release-x86_64-unknown-linux-gnu.tar.bz2" && \
+    echo "${AGAVE_SHA256}  /tmp/agave.tar.bz2" | sha256sum -c - && \
+    mkdir -p /out && \
+    tar -xjf /tmp/agave.tar.bz2 -C /out --strip-components=2 \
+        solana-release/bin/solana solana-release/bin/solana-keygen && \
+    rm /tmp/agave.tar.bz2
+
+# ── Stage 3: runtime ─────────────────────────────────────────────────────────
+FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+
+ARG AGAVE_VERSION
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates libudev1 && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY --from=agave /out/solana /out/solana-keygen /usr/local/bin/
+COPY --from=apex-bridge /out/apex-bridge /usr/local/bin/apex-bridge
+
+# Fail the build if the CLI is not the version this image promises.
+RUN solana --version && \
+    solana --version | grep -q "solana-cli ${AGAVE_VERSION#v} " || \
+    (echo "ERROR: solana CLI is not ${AGAVE_VERSION}" && exit 1)
+
+# Non-root. HOME must be writable: the solana CLI creates ~/.config/solana, and
+# with --key-config apex-bridge writes the admin key to a 0600 temp file in
+# /tmp for the solana CLI and deletes it when done.
+RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin upgrader
+USER upgrader
+WORKDIR /home/upgrader
+
+ENTRYPOINT ["apex-bridge", "deploy-solana", "upgrade-program"]
+CMD ["--help"]

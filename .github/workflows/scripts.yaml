@@ -1,0 +1,46 @@
+name: Scripts and workflows
+
+# Lints and tests the release and upgrade scripts and the workflows on every PR
+# that touches them. Needs no secrets, network services or Solana toolchain.
+
+on:
+  pull_request:
+    paths:
+      - "scripts/**"
+      - ".github/workflows/**"
+  push:
+    branches:
+      - testnet
+    paths:
+      - "scripts/**"
+      - ".github/workflows/**"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Lint and test scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: shellcheck
+        run: shellcheck scripts/*.sh
+
+      - name: actionlint
+        run: |
+          docker run --rm -v "$PWD:/repo:ro" -w /repo \
+            rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 \
+            -no-color
+
+      - name: Test upgrade wrapper
+        run: scripts/test-upgrade-program-docker.sh
+
+      - name: Test release publish guards
+        run: scripts/test-release-publish.sh
