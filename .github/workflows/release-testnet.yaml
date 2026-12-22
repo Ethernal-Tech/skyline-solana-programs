@@ -22,7 +22,6 @@ on:
   push:
     branches:
       - testnet
-      - ci/release-testnet-program # test run of this PR's branch; remove before merging
   workflow_dispatch:
 
 permissions:
@@ -37,9 +36,8 @@ jobs:
     name: Build program
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    # Release only from testnet (and this PR's test branch, removed before merge),
-    # also when started by hand from another ref.
-    if: github.ref == 'refs/heads/testnet' || github.ref == 'refs/heads/ci/release-testnet-program'
+    # Release only from testnet; a manual run started on any other ref is skipped.
+    if: github.ref == 'refs/heads/testnet'
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
 
