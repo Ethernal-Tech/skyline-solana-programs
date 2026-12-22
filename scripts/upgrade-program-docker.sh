@@ -20,6 +20,7 @@
 #                     is reused as is; the apex-bridge commit it holds is printed on every run.
 #   --aws-dir DIR     AWS config dir to mount read-only with --key-config (default: ~/.aws)
 #   --no-aws-dir      do not mount any AWS config dir
+#   --host-network    always use host networking (see Networking below)
 #
 # AWS (--key-config with "type": "aws-ssm"): the admin key is read from SSM Parameter Store
 # at <extra.ssm-parameter-path>/<name>/other_solana_admin. AWS credentials are passed to the
@@ -29,9 +30,14 @@
 # instance role (IMDS) work. Not supported inside the image: credential_process and other
 # helpers that need a program from the host, and *_FILE variables pointing at host paths.
 #
-# Supported setup: Linux with a rootful Docker daemon. The container runs as the calling
-# uid so 0600 keypair files stay readable; rootless Docker or Podman remap that uid, and
-# Docker Desktop has no real host networking.
+# Networking: the container uses Docker's default bridge network, so it cannot reach the
+# EC2 instance metadata service or services on the host's localhost. Host networking is
+# used only with --key-config (for the instance role and a local secrets endpoint), when
+# --url points at the host itself (localhost, 127.x, [::1]), or with --host-network.
+#
+# Supported setup: Linux with a rootful Docker daemon and bash >= 4.4. The container runs
+# as the calling uid so 0600 keypair files stay readable; rootless Docker or Podman remap
+# that uid, and on Docker Desktop host networking is opt-in and limited.
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -42,6 +48,9 @@ build_image=false
 aws_dir="${HOME}/.aws"
 aws_dir_explicit=false
 mount_aws=true
+no_aws_dir_flag=false
+host_network=false
+rpc_url=""
 
 # Flags of `apex-bridge deploy-solana upgrade-program` whose value is a host file.
 file_flags=" build-path admin-key key-config fee-payer upgrade-authority-key "
@@ -52,6 +61,12 @@ using_key_config=false
 
 die() { echo "error: $*" >&2; exit 1; }
 
+# no_comma DESCRIPTION PATH: --mount takes comma-separated options, so a comma in a path
+# would inject one.
+no_comma() {
+    [[ "$2" != *,* ]] || die "$1: path must not contain a comma: $2"
+}
+
 # mount_file FLAG HOSTPATH: bind-mounts HOSTPATH read-only under /inputs/FLAG/ and
 # appends the in-container path to cmd_args.
 mount_file() {
@@ -61,8 +76,7 @@ mount_file() {
     [[ -f "${host_path}" ]] || die "--${flag}: file not found: ${host_path}"
     [[ -r "${host_path}" ]] || die "--${flag}: file not readable: ${host_path}"
     host_path="$(cd "$(dirname "${host_path}")" && pwd)/$(basename "${host_path}")"
-    # --mount takes comma-separated options; a comma in the path would inject one.
-    [[ "${host_path}" != *,* ]] || die "--${flag}: path must not contain a comma: ${host_path}"
+    no_comma "--${flag}" "${host_path}"
     local container_path
     container_path="/inputs/${flag}/$(basename "${host_path}")"
     docker_args+=(--mount "type=bind,source=${host_path},target=${container_path},readonly")
@@ -77,11 +91,13 @@ while [[ $# -gt 0 ]]; do
         --build)       build_image=true ;;
         --aws-dir)     [[ $# -gt 0 ]] || die "--aws-dir needs a value"; aws_dir="$1"; aws_dir_explicit=true; shift ;;
         --aws-dir=*)   aws_dir="${arg#*=}"; aws_dir_explicit=true ;;
-        --no-aws-dir)  mount_aws=false ;;
+        --no-aws-dir)  mount_aws=false; no_aws_dir_flag=true ;;
+        --host-network) host_network=true ;;
         -h)            cmd_args+=("--help") ;;
         --*=*)
             name="${arg%%=*}"; name="${name#--}"; value="${arg#*=}"
             [[ "${name}" == "key-config" ]] && using_key_config=true
+            [[ "${name}" == "url" ]] && rpc_url="${value}"
             if [[ "${file_flags}" == *" ${name} "* ]]; then mount_file "${name}" "${value}"
             else cmd_args+=("${arg}"); fi
             ;;
@@ -92,6 +108,7 @@ while [[ $# -gt 0 ]]; do
                 [[ $# -gt 0 ]] || die "${arg} needs a value"
                 mount_file "${name}" "$1"; shift
             elif [[ $# -gt 0 && "$1" != --* ]]; then
+                [[ "${name}" == "url" ]] && rpc_url="$1"
                 cmd_args+=("${arg}" "$1"); shift
             else
                 cmd_args+=("${arg}")
@@ -104,6 +121,16 @@ done
 if ${aws_dir_explicit} && ! ${using_key_config}; then
     die "--aws-dir is only used with --key-config"
 fi
+if ${aws_dir_explicit} && ${no_aws_dir_flag}; then
+    die "--aws-dir and --no-aws-dir contradict each other"
+fi
+
+# Host networking only where the container needs the host's own network (see header).
+rpc_host="${rpc_url#*://}"; rpc_host="${rpc_host%%/*}"
+case "${rpc_host}" in
+    localhost|localhost:*|127.*|\[::1\]|\[::1\]:*) host_network=true ;;
+esac
+${using_key_config} && host_network=true
 
 command -v docker > /dev/null || die "docker is not installed"
 
@@ -112,10 +139,11 @@ if ${build_image} || ! docker image inspect "${image}" > /dev/null 2>&1; then
     # The image is built from git and the network only; an empty context keeps the repo
     # (and anything else in it) from being sent to the daemon.
     empty_ctx="$(mktemp -d)"
-    build_status=0
-    docker build -f "${repo_dir}/dockerfile.upgrade" -t "${image}" "${empty_ctx}" || build_status=$?
+    trap 'rmdir "${empty_ctx}" 2> /dev/null' EXIT
+    docker build -f "${repo_dir}/dockerfile.upgrade" -t "${image}" "${empty_ctx}" \
+        || die "docker build failed"
     rmdir "${empty_ctx}"
-    [[ ${build_status} -eq 0 ]] || die "docker build failed (exit ${build_status})"
+    trap - EXIT
 fi
 
 echo ">>> ${image}: $(docker run --rm --entrypoint apex-bridge "${image}" version 2>/dev/null \
@@ -125,7 +153,6 @@ echo ">>> ${image}: $(docker run --rm --entrypoint apex-bridge "${image}" versio
 # uid has no home in the image. The root filesystem is read-only.
 docker_args+=(
     --rm --init
-    --network host
     --user "$(id -u):$(id -g)"
     --read-only
     --tmpfs /tmp:mode=1777
@@ -134,6 +161,10 @@ docker_args+=(
     -w /work
 )
 [[ -t 0 && -t 1 ]] && docker_args+=(-it)
+if ${host_network}; then
+    docker_args+=(--network host)
+    echo ">>> host networking (--key-config, a host-local --url or --host-network)" >&2
+fi
 
 # AWS credentials reach the container only when the admin key comes from a secrets manager.
 if ${using_key_config}; then
@@ -146,7 +177,9 @@ if ${using_key_config}; then
     if ${mount_aws}; then
         aws_dir="${aws_dir/#\~/${HOME}}"
         if [[ -d "${aws_dir}" ]]; then
-            docker_args+=(--mount "type=bind,source=$(cd "${aws_dir}" && pwd),target=/work/.aws,readonly")
+            aws_dir="$(cd "${aws_dir}" && pwd)"
+            no_comma "--aws-dir" "${aws_dir}"
+            docker_args+=(--mount "type=bind,source=${aws_dir},target=/work/.aws,readonly")
         elif ${aws_dir_explicit}; then
             die "--aws-dir: directory not found: ${aws_dir}"
         fi

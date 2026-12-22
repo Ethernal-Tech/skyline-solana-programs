@@ -1,14 +1,19 @@
 name: Release testnet program
 
 # Every push to testnet builds the program with dockerfile.latest (Agave 4.5.0,
-# SBPF v3, program ID checked) and publishes a GitHub release with:
+# SBPF v3, program ID checked) and publishes a GitHub pre-release with:
 #   skyline_program.so    the program to deploy / upgrade
 #   skyline_program.json  its IDL
 #   SHA256SUMS.txt        checksums of both
+# plus a signed build provenance attestation for the .so and the IDL:
+#   gh attestation verify skyline_program.so --repo Ethernal-Tech/skyline-solana-programs
 # Tag: testnet-v<Cargo.toml version>-<short commit>, e.g. testnet-v2.0.0-8ee69d9.
+#
+# The build runs with a read-only token; only the publish job can write.
 # Re-running for a commit that already has a release only refreshes the notes; it
-# fails if the rebuilt files differ from the published SHA256SUMS.txt, so a
-# published binary is never silently replaced.
+# fails if the rebuilt files differ from the published SHA256SUMS.txt (nothing
+# proves the build is byte-reproducible), so a published binary is never
+# silently replaced.
 
 on:
   push:
@@ -25,15 +30,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Build and release program
+  build:
+    name: Build program
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    # Publish only from testnet (and this PR's test branch, removed before merge),
+    # Release only from testnet (and this PR's test branch, removed before merge),
     # also when started by hand from another ref.
     if: github.ref == 'refs/heads/testnet' || github.ref == 'refs/heads/ci/release-testnet-program'
-    permissions:
-      contents: write # create the tag and the release
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
 
     steps:
       - name: Checkout
@@ -100,6 +105,7 @@ jobs:
             echo "- Program ID: \`${program_id}\`"
             echo "- Built with \`dockerfile.latest\` (Agave 4.5.0, SBPF v3)"
             echo "- Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "- Verify: \`gh attestation verify skyline_program.so --repo ${GITHUB_REPOSITORY}\`"
             echo
             echo '```'
             echo "$elf_header"
@@ -108,10 +114,49 @@ jobs:
             echo '```'
           } > dist/notes.md
 
+      - name: Upload artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: skyline-program
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the tag and the release
+      id-token: write # sign the provenance attestation
+      attestations: write # store it
+
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: skyline-program
+          path: dist
+
+      - name: Check the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          # A tag of this name that points elsewhere would make the release name the
+          # wrong commit (gh release create ignores --target for an existing tag).
+          if tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.sha' 2>/dev/null); then
+            if [ "$tag_sha" != "$GITHUB_SHA" ]; then
+              echo "::error::tag $TAG exists and points at $tag_sha, not $GITHUB_SHA"; exit 1
+            fi
+            echo "tag $TAG already points at $GITHUB_SHA"
+          fi
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.meta.outputs.tag }}
+          TAG: ${{ needs.build.outputs.tag }}
         run: |
           files=(dist/skyline_program.so dist/skyline_program.json dist/SHA256SUMS.txt)
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
@@ -131,3 +176,11 @@ jobs:
               --prerelease \
               "${files[@]}"
           fi
+
+      # After publishing, so files that differ from an existing release are never signed.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/skyline_program.so
+            dist/skyline_program.json
