@@ -77,11 +77,16 @@ publish() {
             gh release edit "${TAG}" --repo "${repo}" --notes-file "${dist}/notes.md"
             ;;
         create)
-            # Created explicitly (not by gh release create) so a refusal names the tag call.
-            if [[ -z "$(tag_commit)" ]]; then
+            # Checked again: a tag could have appeared on another commit since `check`.
+            local sha
+            sha="$(tag_commit)"
+            if [[ -z "${sha}" ]]; then
+                # Created explicitly (not by gh release create) so a refusal names the tag call.
                 gh api -X POST "repos/${repo}/git/refs" \
                     -f "ref=refs/tags/${TAG}" -f "sha=${GITHUB_SHA}" > /dev/null \
                     || die "creating tag ${TAG} at ${GITHUB_SHA} failed"
+            elif [[ "${sha}" != "${GITHUB_SHA}" ]]; then
+                die "tag ${TAG} now points at ${sha}, not ${GITHUB_SHA}"
             fi
             gh release create "${TAG}" --repo "${repo}" --verify-tag \
                 --title "${TAG}" --notes-file "${dist}/notes.md" --prerelease \

@@ -104,6 +104,15 @@ MODE=create STUB_TAG="light:abc1234full" STUB_RELEASE=absent STUB_SUMS="" run_ca
 [[ ${status} -eq 0 ]] && ! grep -q "git/refs" <<< "${calls}" \
     && ok "create: existing tag on this commit is reused" || not_ok "create: existing tag on this commit is reused"
 
+MODE=create STUB_TAG="light:otherCommit" STUB_RELEASE=absent STUB_SUMS="" run_case publish
+[[ ${status} -ne 0 && "${output}" == *"now points at otherCommit"* ]] && ! grep -q "release create" <<< "${calls}" \
+    && ok "create: tag moved to another commit since check fails, no release" \
+    || not_ok "create: tag moved to another commit since check fails, no release"
+
+MODE=create STUB_TAG=error STUB_RELEASE=absent STUB_SUMS="" run_case publish
+[[ ${status} -ne 0 ]] && ! grep -q "release create\|git/refs -f" <<< "${calls}" \
+    && ok "create: tag lookup error fails closed" || not_ok "create: tag lookup error fails closed"
+
 MODE=edit STUB_TAG="light:abc1234full" STUB_RELEASE=present STUB_SUMS="" run_case publish
 [[ ${status} -eq 0 ]] && grep -q "release edit ${TAG}" <<< "${calls}" && ! grep -q "upload\|create" <<< "${calls}" \
     && ok "edit: only the notes change" || not_ok "edit: only the notes change"
