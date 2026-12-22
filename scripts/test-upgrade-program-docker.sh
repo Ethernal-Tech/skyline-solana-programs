@@ -74,6 +74,19 @@ has_line "host" && ok "--key-config uses host networking" || not_ok "--key-confi
 run_case --url http://127.0.0.1:8899 --admin-key "${work}/admin.json"
 has_line "host" && ok "loopback --url uses host networking" || not_ok "loopback --url uses host networking"
 
+for url in http://localhost:8899 "http://[::1]:8899" http://127.0.0.1 http://127.10.0.2:8899/path; do
+    run_case --url="${url}" --admin-key "${work}/admin.json"
+    has_line "host" && ok "host-local --url=${url} uses host networking" \
+        || not_ok "host-local --url=${url} uses host networking"
+done
+
+for url in http://127.0.0.1@evil.example http://127.evil.example https://localhost.evil.example \
+           "http://evil.example/?h=127.0.0.1"; do
+    run_case --url "${url}" --admin-key "${work}/admin.json"
+    ! has_line "host" && ok "remote --url ${url} stays on the bridge network" \
+        || not_ok "remote --url ${url} stays on the bridge network"
+done
+
 run_case "${base[@]}" --admin-key "${work}/admin.json" --host-network
 has_line "host" && ok "--host-network forces host networking" || not_ok "--host-network forces host networking"
 

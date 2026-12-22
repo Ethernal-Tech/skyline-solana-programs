@@ -30,10 +30,14 @@
 # instance role (IMDS) work. Not supported inside the image: credential_process and other
 # helpers that need a program from the host, and *_FILE variables pointing at host paths.
 #
-# Networking: the container uses Docker's default bridge network, so it cannot reach the
-# EC2 instance metadata service or services on the host's localhost. Host networking is
-# used only with --key-config (for the instance role and a local secrets endpoint), when
-# --url points at the host itself (localhost, 127.x, [::1]), or with --host-network.
+# Networking: the container uses Docker's default bridge network, so it cannot reach
+# services on the host's localhost. Host networking is used only with --key-config (for
+# the instance role and a local secrets endpoint), when --url points at the host itself
+# (localhost, 127.x.x.x, [::1]), or with --host-network.
+# On EC2 the bridge network keeps the instance metadata service (and the instance role's
+# credentials) out of reach only when IMDSv2 is required with a hop limit of 1; with
+# IMDSv1 or a hop limit >= 2 (Amazon Linux 2023 uses 2) run key-file upgrades elsewhere
+# or set that limit.
 #
 # Supported setup: Linux with a rootful Docker daemon and bash >= 4.4. The container runs
 # as the calling uid so 0600 keypair files stay readable; rootless Docker or Podman remap
@@ -126,10 +130,10 @@ if ${aws_dir_explicit} && ${no_aws_dir_flag}; then
 fi
 
 # Host networking only where the container needs the host's own network (see header).
-rpc_host="${rpc_url#*://}"; rpc_host="${rpc_host%%/*}"
-case "${rpc_host}" in
-    localhost|localhost:*|127.*|\[::1\]|\[::1\]:*) host_network=true ;;
-esac
+rpc_host="${rpc_url#*://}"; rpc_host="${rpc_host%%[/?#]*}"; rpc_host="${rpc_host##*@}"
+if [[ "${rpc_host}" =~ ^(localhost|127(\.[0-9]{1,3}){3}|\[::1\])(:[0-9]+)?$ ]]; then
+    host_network=true
+fi
 ${using_key_config} && host_network=true
 
 command -v docker > /dev/null || die "docker is not installed"

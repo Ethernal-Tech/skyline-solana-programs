@@ -6,14 +6,17 @@ name: Release testnet program
 #   skyline_program.json  its IDL
 #   SHA256SUMS.txt        checksums of both
 # plus a signed build provenance attestation for the .so and the IDL:
-#   gh attestation verify skyline_program.so --repo Ethernal-Tech/skyline-solana-programs
+#   gh attestation verify skyline_program.so --repo Ethernal-Tech/skyline-solana-programs \
+#     --signer-workflow Ethernal-Tech/skyline-solana-programs/.github/workflows/release-testnet.yaml \
+#     --source-ref refs/heads/testnet
 # Tag: testnet-v<Cargo.toml version>-<short commit>, e.g. testnet-v2.0.0-8ee69d9.
 #
-# The build runs with a read-only token; only the publish job can write.
-# Re-running for a commit that already has a release only refreshes the notes; it
-# fails if the rebuilt files differ from the published SHA256SUMS.txt (nothing
-# proves the build is byte-reproducible), so a published binary is never
-# silently replaced.
+# The build runs with a read-only token; only the publish job can write. Its
+# guards live in scripts/release-publish.sh (tested by scripts/test-release-publish.sh):
+# a tag already on another commit fails, lookup errors fail closed, and a re-run
+# for a commit that already has a release only refreshes the notes, failing if
+# the rebuilt files differ from the published SHA256SUMS.txt (nothing proves the
+# build is byte-reproducible), so a published binary is never replaced.
 
 on:
   push:
@@ -105,7 +108,7 @@ jobs:
             echo "- Program ID: \`${program_id}\`"
             echo "- Built with \`dockerfile.latest\` (Agave 4.5.0, SBPF v3)"
             echo "- Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-            echo "- Verify: \`gh attestation verify skyline_program.so --repo ${GITHUB_REPOSITORY}\`"
+            echo "- Verify: \`gh attestation verify skyline_program.so --repo ${GITHUB_REPOSITORY} --signer-workflow ${GITHUB_REPOSITORY}/.github/workflows/release-testnet.yaml --source-ref refs/heads/testnet\`"
             echo
             echo '```'
             echo "$elf_header"
@@ -132,55 +135,40 @@ jobs:
       id-token: write # sign the provenance attestation
       attestations: write # store it
 
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.build.outputs.tag }}
+      DIST: dist
+
     steps:
+      - name: Checkout publish script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/release-publish.sh
+          sparse-checkout-cone-mode: false
+
       - name: Download artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: skyline-program
           path: dist
 
-      - name: Check the tag
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.build.outputs.tag }}
-        run: |
-          # A tag of this name that points elsewhere would make the release name the
-          # wrong commit (gh release create ignores --target for an existing tag).
-          if tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq '.object.sha' 2>/dev/null); then
-            if [ "$tag_sha" != "$GITHUB_SHA" ]; then
-              echo "::error::tag $TAG exists and points at $tag_sha, not $GITHUB_SHA"; exit 1
-            fi
-            echo "tag $TAG already points at $GITHUB_SHA"
-          fi
+      # Tag on another commit, lookup errors, or a published release with other
+      # files: fail here, before anything is signed or published.
+      - name: Check tag and existing release
+        id: check
+        run: scripts/release-publish.sh check
 
-      - name: Publish release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.build.outputs.tag }}
-        run: |
-          files=(dist/skyline_program.so dist/skyline_program.json dist/SHA256SUMS.txt)
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
-              --pattern SHA256SUMS.txt --output published-SHA256SUMS.txt
-            if ! diff -u published-SHA256SUMS.txt dist/SHA256SUMS.txt; then
-              echo "::error::$TAG is already published with different files; not replacing them"
-              exit 1
-            fi
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file dist/notes.md
-            echo "$TAG already published with identical files; notes refreshed"
-          else
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
-              --target "$GITHUB_SHA" \
-              --title "$TAG" \
-              --notes-file dist/notes.md \
-              --prerelease \
-              "${files[@]}"
-          fi
-
-      # After publishing, so files that differ from an existing release are never signed.
+      # Before publishing, so a public release never lacks its attestation.
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             dist/skyline_program.so
             dist/skyline_program.json
+
+      - name: Publish release
+        env:
+          MODE: ${{ steps.check.outputs.mode }}
+        run: scripts/release-publish.sh publish
